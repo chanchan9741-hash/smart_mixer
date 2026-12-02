@@ -1,3 +1,7 @@
+<p align="right">
+  <b>🇰🇷 한국어</b> | <a href="./README.en.md">🇺🇸 English</a> | <a href="./README.ja.md">🇯🇵 日本語</a>
+</p>
+
 # 스마트 오디오 믹서 (Smart Audio Mixer) — C++17 & HTDemucs 하이브리드 시스템
 
 > **순수 C++17 실시간 DSP/WASAPI/Win32 GUI 코어와 STM32H743(Zero-Heap 155KB SRAM) 임베디드 펌웨어, Meta HTDemucs AI 4-Stem 딥러닝 분리를 결합한 하이브리드 5채널 실시간 오디오 믹싱 시스템**
