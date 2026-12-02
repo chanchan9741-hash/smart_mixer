@@ -1,13 +1,32 @@
-# 스마트 오디오 믹서 (Smart Audio Mixer) - C++17 & HTDemucs 하이브리드 시스템
+# 스마트 오디오 믹서 (Smart Audio Mixer) — C++17 & HTDemucs 하이브리드 시스템
 
-본 프로젝트는 **[스마트 오디오 믹서 설계서]**의 기능 및 성능 요구사항(S-FR-1 ~ S-FR-7, PR-1 ~ PR-3)을 충족하도록 **순수 C++(C++17) 실시간 DSP/GUI 코어**와 **Meta HTDemucs AI 딥러닝 스템 분리 파이프라인**을 결합해 개발한 하이브리드 오디오 믹싱 시스템입니다.
+> **순수 C++17 실시간 DSP/WASAPI/Win32 GUI 코어와 STM32H743(Zero-Heap 155KB SRAM) 임베디드 펌웨어, Meta HTDemucs AI 4-Stem 딥러닝 분리를 결합한 하이브리드 5채널 실시간 오디오 믹싱 시스템**
+
+![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus&logoColor=white)
+![STM32H743](https://img.shields.io/badge/MCU-STM32H743VIT6_(Cortex--M7)-03234B?logo=stmicroelectronics&logoColor=white)
+![Zero Heap](https://img.shields.io/badge/SRAM-Zero--Heap_155KB-2E7D32)
+![Audio](https://img.shields.io/badge/Audio-WASAPI_Low_Latency-6A1B9A)
+![PyTorch](https://img.shields.io/badge/AI-Meta_HTDemucs_(PyTorch)-EE4C2C?logo=pytorch&logoColor=white)
+
+본 프로젝트는 기능 및 성능 요구사항(`S-FR-1` ~ `S-FR-7`, `PR-1` ~ `PR-3`)을 충족하도록 **순수 C++17 실시간 DSP/GUI 코어**와 **Meta HTDemucs AI 딥러닝 스템 분리 파이프라인**을 결합해 개발한 하이브리드 오디오 믹싱 시스템입니다.
 
 ---
 
-## 1. 프로젝트 아키텍처 (C++17 Core + Python HTDemucs)
+## 1. 시스템 아키텍처 (C++17 Core + STM32H743 HIL + Python HTDemucs)
+
+```mermaid
+flowchart LR
+    Mic["마이크 / 라인 입력 & 음원 파일 (MP3/WAV/FLAC/M4A)"] -->|"Media Foundation / WASAPI Capture"| Host["PC 호스트 콘솔 (smart_mixer_gui.exe · C++17)"]
+    Host -->|"백그라운드 4-Stem 분리"| Demucs["Meta HTDemucs AI 러너 (scripts/demucs_runner.py)"]
+    Demucs -->|"Vocal · Beat · Inst 스템 동기 재생"| Host
+    Host <-->|"USB VCP (115200bps) 또는 UDP HIL 루프백"| Mcu["STM32H743VIT6 온보드 펌웨어 / 시뮬레이터 (Zero-Heap 155KB SRAM)"]
+    Mcu -->|"Radix-2 FFT AFS · 3-Band EQ · LUFS · STFT · 128x64 OLED"| Out["가상 스피커 / WASAPI 저지연 출력"]
+```
+
+### 저장소 구조
 
 ```text
-project/
+smart_mixer/
 ├── 졸업작품설계서_양식.docx         # 졸업작품 원본 설계서 양식
 ├── README.md                       # 프로젝트 아키텍처 및 빌드/실행 가이드
 │
@@ -69,13 +88,13 @@ project/
 
 | 요구사항 번호 | 요구사항 명칭 | 구현 파일 | 핵심 기술 상세 |
 |---|---|---|---|
-| **S-FR-1** | 버퍼 관리 및 5채널 오디오 믹싱 | [ring_buffer.hpp](file:///g:/내%20드라이브/project/cpp/include/ring_buffer.hpp)<br>[mixer.hpp](file:///g:/내%20드라이브/project/cpp/include/mixer.hpp)<br>[wasapi_capture.hpp](file:///g:/내%20드라이브/project/cpp/include/wasapi_capture.hpp)<br>[wasapi_render.hpp](file:///g:/내%20드라이브/project/cpp/include/wasapi_render.hpp) | • `std::mutex` 기반 스레드 세이프 원형 링 버퍼 및 언더런/오버런 실시간 감시<br>• WASAPI 이벤트 기반 출력 렌더링(`AUDCLNT_STREAMFLAGS_EVENTCALLBACK`) + `timeBeginPeriod(1)`<br>• 5채널(CH0 Master, CH1 Vocal, CH2 Beat, CH3 Mic In 1, CH4 Line In 2/Inst) 독립 제어 |
-| **S-FR-2** | 센서 입력 맵핑 | [controller_mapper.hpp](file:///g:/내%20드라이브/project/cpp/include/controller_mapper.hpp)<br>[serial_port.hpp](file:///g:/내%20드라이브/project/cpp/include/serial_port.hpp)<br>[hardware_ipc.hpp](file:///g:/내%20드라이브/project/cpp/include/hardware_ipc.hpp) | • 아날로그 ADC 노이즈 제거용 `InputSmoothingFilter` (EMA 지수이동평균 필터, `alpha=0.3`)<br>• 리니어 페이더 Log 스케일 dB 게인(`-60dB ~ +6dB`) 맵핑<br>• Win32 USB VCP 시리얼 및 UDP 루프백 양방향 동기화 패킷 처리 |
-| **S-FR-3** | 자동 피드백 억제 (AFS) | [afs.hpp](file:///g:/내%20드라이브/project/cpp/include/afs.hpp)<br>[biquad.hpp](file:///g:/내%20드라이브/project/cpp/include/biquad.hpp) | • Cooley-Tukey Radix-2 FFT(1024-point) 및 이동평균 기준선 대비 돌출 피크(12dB) 탐지<br>• 지속성(`persistence=3`) 검사로 타악기와 하울링 구분<br>• 마이크 입력단(CH 3)에 최대 8개의 협대역(`Q=12.0`, `-18dB`) 디지털 노치 필터 동적 할당 |
-| **S-FR-4** | AI 스템 분리 & 실시간 직교 분리 | [demucs_runner.py](file:///g:/내%20드라이브/project/scripts/demucs_runner.py)<br>[audio_file_player.hpp](file:///g:/내%20드라이브/project/cpp/include/audio_file_player.hpp)<br>[stem_separator.hpp](file:///g:/내%20드라이브/project/cpp/include/stem_separator.hpp) | • MP3/WAV/FLAC/M4A 음원 열기 시 Media Foundation PCM 디코딩 → 백그라운드 **Meta HTDemucs**(`htdemucs`) AI 분리 실행 및 진행률(`0~100%`) 실시간 표시<br>• 분리된 3-Way 스템(`_ai_vocal.wav`, `_ai_beat.wav`, `_ai_inst.wav`)을 단일 재생 헤드로 완벽 동기화 재생(`read_frames_stems`) 및 캐시 자동 로드<br>• CH 1(Vocal), CH 2(Beat/Drums), CH 4(Inst/Bass+Other) 독립 믹싱 + CH 3 실시간 마이크 합산<br>• 실시간 스트림용 50% Overlap-Add(제곱근 Hann COLA) C++ STFT 분리기 및 3-Way WAV 저장 지원 |
-| **S-FR-5** | 라우드니스 매치 | [loudness.hpp](file:///g:/내%20드라이브/project/cpp/include/loudness.hpp) | • ITU-R BS.1770 K-weighting 필터 기반 실시간 LUFS 산출<br>• 목표치(`-14.0 LUFS` 기본) 자동 게인 보정 및 EMA 스무딩(Pumping 방지)<br>• `-0.5 dBFS` 클리핑 방지 피크 리미터(Peak Limiter) |
-| **S-FR-6** | UI 렌더링 코드 | [ui_renderer.hpp](file:///g:/내%20드라이브/project/cpp/include/ui_renderer.hpp)<br>[gui_window.hpp](file:///g:/내%20드라이브/project/cpp/include/gui_window.hpp) | • Win32 GDI 더블 버퍼링 60 FPS 실시간 16밴드 FFT 스펙트럼 & 5채널 VU 미터<br>• 입·출력 오디오 장치 선택 콤보박스, 하울링 감지 토스트 알림 및 HTDemucs 진행률 바<br>• 0.96인치 128×64 OLED SSD1306 프레임버퍼 바이트 생성(`generate_oled_buffer`) |
-| **S-FR-7** | 작업 안정화 & 안티-팝 | [debouncer.hpp](file:///g:/내%20드라이브/project/cpp/include/debouncer.hpp)<br>[mixer.hpp](file:///g:/내%20드라이브/project/cpp/include/mixer.hpp) | • 스위치 채터링 방지 디바운서 (`25ms` 디바운스, `600ms` 롱프레스)<br>• 페이더 조작 시 팝 노이즈 차단을 위한 샘플별 선형 게인 램프(Gain Ramp) |
+| **S-FR-1** | 버퍼 관리 및 5채널 오디오 믹싱 | [ring_buffer.hpp](cpp/include/ring_buffer.hpp)<br>[mixer.hpp](cpp/include/mixer.hpp)<br>[wasapi_capture.hpp](cpp/include/wasapi_capture.hpp)<br>[wasapi_render.hpp](cpp/include/wasapi_render.hpp) | • `std::mutex` 기반 스레드 세이프 원형 링 버퍼 및 언더런/오버런 실시간 감시<br>• WASAPI 이벤트 기반 출력 렌더링(`AUDCLNT_STREAMFLAGS_EVENTCALLBACK`) + `timeBeginPeriod(1)`<br>• 5채널(CH0 Master, CH1 Vocal, CH2 Beat, CH3 Mic In 1, CH4 Line In 2/Inst) 독립 제어 |
+| **S-FR-2** | 센서 입력 맵핑 | [controller_mapper.hpp](cpp/include/controller_mapper.hpp)<br>[serial_port.hpp](cpp/include/serial_port.hpp)<br>[hardware_ipc.hpp](cpp/include/hardware_ipc.hpp) | • 아날로그 ADC 노이즈 제거용 `InputSmoothingFilter` (EMA 지수이동평균 필터, `alpha=0.3`)<br>• 리니어 페이더 Log 스케일 dB 게인(`-60dB ~ +6dB`) 맵핑<br>• Win32 USB VCP 시리얼 및 UDP 루프백 양방향 동기화 패킷 처리 |
+| **S-FR-3** | 자동 피드백 억제 (AFS) | [afs.hpp](cpp/include/afs.hpp)<br>[biquad.hpp](cpp/include/biquad.hpp) | • Cooley-Tukey Radix-2 FFT(1024-point) 및 이동평균 기준선 대비 돌출 피크(12dB) 탐지<br>• 지속성(`persistence=3`) 검사로 타악기와 하울링 구분<br>• 마이크 입력단(CH 3)에 최대 8개의 협대역(`Q=12.0`, `-18dB`) 디지털 노치 필터 동적 할당 |
+| **S-FR-4** | AI 스템 분리 & 실시간 직교 분리 | [demucs_runner.py](scripts/demucs_runner.py)<br>[audio_file_player.hpp](cpp/include/audio_file_player.hpp)<br>[stem_separator.hpp](cpp/include/stem_separator.hpp) | • MP3/WAV/FLAC/M4A 음원 열기 시 Media Foundation PCM 디코딩 → 백그라운드 **Meta HTDemucs**(`htdemucs`) AI 분리 실행 및 진행률(`0~100%`) 실시간 표시<br>• 분리된 3-Way 스템(`_ai_vocal.wav`, `_ai_beat.wav`, `_ai_inst.wav`)을 단일 재생 헤드로 완벽 동기화 재생(`read_frames_stems`) 및 캐시 자동 로드<br>• CH 1(Vocal), CH 2(Beat/Drums), CH 4(Inst/Bass+Other) 독립 믹싱 + CH 3 실시간 마이크 합산<br>• 실시간 스트림용 50% Overlap-Add(제곱근 Hann COLA) C++ STFT 분리기 및 3-Way WAV 저장 지원 |
+| **S-FR-5** | 라우드니스 매치 | [loudness.hpp](cpp/include/loudness.hpp) | • ITU-R BS.1770 K-weighting 필터 기반 실시간 LUFS 산출<br>• 목표치(`-14.0 LUFS` 기본) 자동 게인 보정 및 EMA 스무딩(Pumping 방지)<br>• `-0.5 dBFS` 클리핑 방지 피크 리미터(Peak Limiter) |
+| **S-FR-6** | UI 렌더링 코드 | [ui_renderer.hpp](cpp/include/ui_renderer.hpp)<br>[gui_window.hpp](cpp/include/gui_window.hpp) | • Win32 GDI 더블 버퍼링 60 FPS 실시간 16밴드 FFT 스펙트럼 & 5채널 VU 미터<br>• 입·출력 오디오 장치 선택 콤보박스, 하울링 감지 토스트 알림 및 HTDemucs 진행률 바<br>• 0.96인치 128×64 OLED SSD1306 프레임버퍼 바이트 생성(`generate_oled_buffer`) |
+| **S-FR-7** | 작업 안정화 & 안티-팝 | [debouncer.hpp](cpp/include/debouncer.hpp)<br>[mixer.hpp](cpp/include/mixer.hpp) | • 스위치 채터링 방지 디바운서 (`25ms` 디바운스, `600ms` 롱프레스)<br>• 페이더 조작 시 팝 노이즈 차단을 위한 샘플별 선형 게인 램프(Gain Ramp) |
 
 ---
 
@@ -115,8 +134,8 @@ start .\smart_mixer_gui.exe
 ```
 
 * **하드웨어 시뮬레이터 물리 조작**:
-  * **기기 전용 마이크 입력 (`🎤 HW MIC IN`)**: 물리 WASAPI 마이크·가상 보컬·무음 선택 및 `⚡ 2.5kHz 기기 하울링 주입` 버튼 (`smart_mixer_gui.exe` PC 쪽에서는 마이크를 직접 받지 않음)
-  * **가상 스피커 (`🔊 VIRTUAL SPEAKER -> PC IN`)**: 실시간 출력 파형·L/R 레벨 시각화 및 처리된 최종 오디오를 PC 소프트웨어 입력(`🎛️ [기기 가상 스피커] STM32 HW Audio In`)으로 상시 스트리밍 (선택 시 기기 직접 모니터 출력도 가능)
+  * **기기 전용 마이크 입력 (`HW MIC IN`)**: 물리 WASAPI 마이크·가상 보컬·무음 선택 및 `2.5kHz 기기 하울링 주입` 버튼 (`smart_mixer_gui.exe` PC 쪽에서는 마이크를 직접 받지 않음)
+  * **가상 스피커 (`VIRTUAL SPEAKER -> PC IN`)**: 실시간 출력 파형·L/R 레벨 시각화 및 처리된 최종 오디오를 PC 소프트웨어 입력(`[기기 가상 스피커] STM32 HW Audio In`)으로 상시 스트리밍 (선택 시 기기 직접 모니터 출력도 가능)
   * **5채널 페이더 / EQ 3-Band 노브(LOW/MID/HIGH)**: 마우스 드래그로 실시간 게인·EQ 조절 (EQ 노브 우클릭 시 `0.0 dB` 리셋)
   * **택트 버튼(`[AFS]`, `[STEM]`, `[LOUD]`)**: 클릭 토글 (`25ms` 채터링 필터 동작), `[AFS]` **600ms 롱프레스** 시 하울링 노치 필터 전체 리셋
   * **EC11 로터리 엔코더**: 좌클릭/휠 업(`+0.5 LUFS`), 우클릭/휠 다운(`-0.5 LUFS`)으로 목표 음압 조절
