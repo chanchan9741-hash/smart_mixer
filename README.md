@@ -98,7 +98,27 @@ smart_mixer/
 
 ---
 
-## 4. 빌드 및 실행 방법
+## 4. 핵심 문제 해결 경험 (STAR)
+
+### 사례 1. STM32H743 온보드 실시간 DSP의 Zero-Heap 정적 SRAM 경량화 & 하울링 억제(AFS)
+- **S (Situation · 상황):** 5채널 라이브 오디오 믹싱 환경에서는 마이크 하울링(피드백)과 페이더·스위치 조작 시 팝 노이즈가 치명적이며, 제한된 SRAM(`1MB`)을 가진 MCU(`STM32H743VIT6`) 환경에서 동적 힙(`malloc`/`new`)을 사용하면 메모리 단편화와 실시간 오디오 지터 위험이 컸습니다.
+- **T (Task · 과제):** 동적 힙 할당을 전혀 쓰지 않는 **Zero-Heap 정적 메모리 구조** 안에 5채널 믹싱, 실시간 FFT 기반 하울링 억제(AFS), 라우드니스 매치(LUFS), 3-Band EQ, 50% OLA STFT, 128×64 OLED 버퍼 생성까지 온보드 펌웨어로 완결해야 했습니다.
+- **A (Action · 행동):**
+  - [embedded_dsp.hpp](stm32_firmware/embedded_dsp.hpp)와 [afs.hpp](cpp/include/afs.hpp)에 고정 크기 `StaticRingBuffer`와 `1024-point` Cooley-Tukey Radix-2 FFT + 이동평균 대비 `12dB` 돌출 피크 & 지속성(`persistence=3`) 검사 기반 최대 8노치(`Q=12.0`, `-18dB`) 동적 할당 AFS를 구현했습니다.
+  - [mixer.hpp](cpp/include/mixer.hpp)·[debouncer.hpp](cpp/include/debouncer.hpp)·[loudness.hpp](cpp/include/loudness.hpp)에 샘플별 선형 게인 램프(안티-팝), `25ms` 채터링 필터/`600ms` 롱프레스, ITU-R BS.1770 K-weighting LUFS & `-0.5 dBFS` 피크 리미터를 적용했습니다.
+- **R (Result · 결과):** 전체 온보드 실시간 DSP 코어를 **`155.055 KB` 정적 SRAM(Zero-Heap)** 내에 수용했고, PC 호스트 8대 모듈 단위 테스트([test_main.cpp](cpp/tests/test_main.cpp)) 및 STM32 펌웨어 6종 단위 테스트([test_firmware.cpp](stm32_firmware/test_firmware.cpp))·ARM Cortex-M7 크로스 컴파일 타겟(`make arm`)을 구축했습니다.
+
+### 사례 2. MCU 실행 불가 AI 스템 분리(HTDemucs)의 HW/SW 역할 분할 및 HIL 시뮬레이션
+- **S (Situation · 상황):** PyTorch 기반 Meta `HTDemucs` 4-Stem 딥러닝 모델은 연산량과 메모리 규모 때문에 MCU에서 직접 실행할 수 없으며, 실물 STM32 보드가 연결되지 않은 개발 환경에서도 펌웨어의 DSP·물리 버튼·OLED 동작을 동일하게 검증할 필요가 있었습니다.
+- **T (Task · 과제):** AI 딥러닝 연산은 PC 호스트에, 실시간 DSP·물리 제어는 MCU에 분리 배치하고, **실물 USB VCP와 가상 하드웨어 시뮬레이터(HIL) 양쪽에서 동일한 펌웨어 코드가 동작하는 양방향 연동 구조**를 설계해야 했습니다.
+- **A (Action · 행동):**
+  - PC 호스트([gui_main.cpp](cpp/src/gui_main.cpp), [demucs_runner.py](scripts/demucs_runner.py), [audio_file_player.hpp](cpp/include/audio_file_player.hpp))가 음원 디코딩, 백그라운드 HTDemucs 3-Way(`Vocal/Beat/Inst`) 분리, WASAPI 이벤트 기반 저지연 입출력을 전담하도록 역할을 분리했습니다.
+  - [hardware_ipc.hpp](cpp/include/hardware_ipc.hpp)·[hardware_sim_window.hpp](cpp/include/hardware_sim_window.hpp)에 실제 STM32 펌웨어(`Stm32MixerFirmware`)를 탑재한 물리 보드 시뮬레이터와 PC 콘솔 간 UDP 루프백 HIL 통신 및 실물 보드용 USB VCP(`115200 bps`, [serial_port.hpp](cpp/include/serial_port.hpp))를 구현했습니다.
+- **R (Result · 결과):** 실물 STM32 보드 연동(`--com COMx`)과 2창 HIL 시뮬레이터(`hardware_sim_gui.exe` ↔ `smart_mixer_gui.exe`) 모두에서 PC AI 스템과 기기 마이크(`CH 3`)를 실시간 믹싱·모니터링할 수 있는 테스트 및 데모 파이프라인을 완성했습니다.
+
+---
+
+## 5. 빌드 및 실행 방법
 
 ### 1) 필수 환경 및 빌드
 * **C++ 코어**: MinGW GCC (`g++` C++17)만으로 외부 C++ 라이브러리 없이 즉시 컴파일됩니다.
