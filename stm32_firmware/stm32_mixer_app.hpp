@@ -1,13 +1,13 @@
 /**
  * @file stm32_mixer_app.hpp
- * @brief STM32H743VIT6 스마트 오디오 믹서 온보드 통합 펌웨어 애플리케이션
+ * @brief NUCLEO-G474RE (STM32G474RET6, 170MHz Cortex-M4F, 128KB SRAM) 스마트 오디오 믹서 온보드 통합 펌웨어 애플리케이션
  *
  * 하드웨어에서 즉석(Hard Real-time < 5ms)으로 실행 가능한 모든 기능을 담당합니다:
  *  - 마이크/라인/USB 오디오 5채널 믹싱 & Gain Ramping 안티-팝
  *  - 마이크 입력(CH3) 실시간 AFS 하울링 자동 억제
  *  - K-Weighting 라우드니스 매치 & 피크 리미터
  *  - 3-Band 마스터 EQ (Low/Mid/High)
- *  - 단독 동작 시 실시간 STFT 스템 분리
+ *  - 단독 동작 시 실시간 STFT 스템 분리 (공용 FFT 스크래치 및 선형 OLA 최적화)
  *  - Bourns 페이더/노브 ADC 스무딩 & 25ms 스위치 디바운싱
  *  - SSD1306 128x64 OLED 스펙트럼/하울링 알림 렌더링 & LED 구동
  *  - USB VCP 시리얼을 통한 PC 호스트(HTDemucs AI / GUI)와의 양방향 동기화
@@ -49,7 +49,7 @@ public:
         }
         m_vu_levels.fill(0.0f);
         m_eq_db.fill(0.0f);
-        m_latest_out.fill(0.0f);
+        m_latest_mono.fill(0.0f);
         m_rx_buf.fill(0);
     }
 
@@ -75,15 +75,14 @@ public:
                             size_t num_frames) {
         if (num_frames == 0 || num_frames > BLOCK_SIZE) return;
 
-        // 1. int16 PCM -> float 정규화
+        // 1. int16 PCM -> float 정규화 (CH3 마이크, CH4 라인)
         for (size_t i = 0; i < num_frames * 2; ++i) {
             m_mic_f[i]  = mic_in_i16  ? (static_cast<float>(mic_in_i16[i])  / 32768.0f) : 0.0f;
-            m_usb_f[i]  = usb_in_i16  ? (static_cast<float>(usb_in_i16[i])  / 32768.0f) : 0.0f;
-            m_line_f[i] = line_in_i16 ? (static_cast<float>(line_in_i16[i]) / 32768.0f) : 0.0f;
+            m_inst_f[i] = line_in_i16 ? (static_cast<float>(line_in_i16[i]) / 32768.0f) : 0.0f;
         }
 
-        // 2. 마이크 채널(CH3) 온보드 실시간 AFS 하울링 억제
-        float howling_freq = m_afs.process(m_mic_f.data(), num_frames);
+        // 2. 마이크 채널(CH3) 온보드 실시간 AFS 하울링 억제 (공용 FFT 스크래치 사용)
+        float howling_freq = m_afs.process(m_mic_f.data(), num_frames, m_shared_fft.data());
         if (howling_freq > 0.0f) {
             uint32_t now = get_now_ms();
             m_howling_alert_until_ms = now + 3000;
@@ -94,22 +93,24 @@ public:
 
         // 3. 스템 라우팅: PC USB 오디오가 있으면 CH1/CH2로, 없으면 하드웨어 단독 실시간 STFT 분리
         if (usb_in_i16 && num_frames == BLOCK_SIZE) {
-            std::memcpy(m_vocal_f.data(), m_usb_f.data(), num_frames * 2 * sizeof(float));
+            for (size_t i = 0; i < num_frames * 2; ++i) {
+                m_vocal_f[i] = static_cast<float>(usb_in_i16[i]) / 32768.0f;
+            }
             std::memset(m_beat_f.data(), 0, num_frames * 2 * sizeof(float));
         } else if (num_frames == BLOCK_SIZE) {
-            m_stft.process_block_512(m_line_f.data(), m_vocal_f.data(), m_beat_f.data(), m_inst_f.data());
+            m_stft.process_block_512(m_inst_f.data(), m_vocal_f.data(), m_beat_f.data(),
+                                     m_inst_f.data(), m_shared_fft.data());
         } else {
             std::memcpy(m_vocal_f.data(), m_mic_f.data(), num_frames * 2 * sizeof(float));
             std::memset(m_beat_f.data(), 0, num_frames * 2 * sizeof(float));
-            std::memcpy(m_inst_f.data(), m_line_f.data(), num_frames * 2 * sizeof(float));
         }
 
         const float* ch_inputs[EmbeddedMixer::NUM_CHANNELS] = {
-            m_mixed_f.data(),
+            nullptr,
             m_vocal_f.data(),
             m_beat_f.data(),
             m_mic_f.data(),
-            (usb_in_i16 ? m_line_f.data() : m_inst_f.data())
+            m_inst_f.data()
         };
 
         finish_audio_block(ch_inputs, dac_out_i16, usb_out_i16, num_frames);
@@ -135,7 +136,7 @@ public:
         }
 
         // CH3 마이크 입력단 실시간 AFS 하울링 억제 (음악 원음 음질 보존)
-        float howling_freq = m_afs.process(m_mic_f.data(), num_frames);
+        float howling_freq = m_afs.process(m_mic_f.data(), num_frames, m_shared_fft.data());
         if (howling_freq > 0.0f) {
             uint32_t now = get_now_ms();
             m_howling_alert_until_ms = now + 3000;
@@ -145,25 +146,25 @@ public:
         }
 
         if (use_external_stems) {
-            for (size_t i = 0; i < num_frames * 2; ++i) {
-                m_usb_f[i] = m_vocal_f[i] + m_beat_f[i] + m_inst_f[i];
-            }
             if (!m_stft.is_enabled()) {
-                std::memcpy(m_vocal_f.data(), m_usb_f.data(), num_frames * 2 * sizeof(float));
+                for (size_t i = 0; i < num_frames * 2; ++i) {
+                    m_vocal_f[i] += m_beat_f[i] + m_inst_f[i];
+                }
                 std::memset(m_beat_f.data(), 0, num_frames * 2 * sizeof(float));
                 std::memset(m_inst_f.data(), 0, num_frames * 2 * sizeof(float));
             }
         } else {
             if (!vocal_in_i16 && num_frames == BLOCK_SIZE) {
-                m_stft.process_block_512(m_mic_f.data(), m_vocal_f.data(), m_line_f.data(), m_usb_f.data());
+                // m_beat_f(드럼)와 m_inst_f(라인2)는 그대로 보존하고, 임시 STFT 비트는 m_mixed_f로 버림
+                m_stft.process_block_512(m_mic_f.data(), m_vocal_f.data(), m_mixed_f.data(),
+                                         nullptr, m_shared_fft.data());
             } else if (!vocal_in_i16) {
                 std::memcpy(m_vocal_f.data(), m_mic_f.data(), num_frames * 2 * sizeof(float));
             }
-            std::memcpy(m_usb_f.data(), m_mic_f.data(), num_frames * 2 * sizeof(float));
         }
 
         const float* ch_inputs[EmbeddedMixer::NUM_CHANNELS] = {
-            m_usb_f.data(),   // CH0: Master reference
+            nullptr,          // CH0: Master (finish_audio_block에서 최종 믹싱 출력으로 VU 산출)
             m_vocal_f.data(), // CH1: Vocal (STFT or HTDemucs Vocal)
             m_beat_f.data(),  // CH2: Beat (Synth Drum or HTDemucs Beat)
             m_mic_f.data(),   // CH3: Mic In 1 (AFS Protected)
@@ -276,7 +277,8 @@ public:
      */
     void on_ui_tick() {
         if (m_has_latest_audio) {
-            m_oled.compute_spectrum(m_latest_out.data(), m_latest_frames);
+            m_oled.compute_spectrum_mono(m_latest_mono.data(), m_latest_frames,
+                                         m_shared_fft.data(), m_afs.get_hann_half());
         }
         bool alert = (get_now_ms() < m_howling_alert_until_ms);
         m_oled.render_framebuffer(m_afs.is_enabled(), m_stft.is_enabled(), m_loudness.is_enabled(), alert);
@@ -304,8 +306,9 @@ private:
                             int16_t* dac_out_i16,
                             int16_t* usb_out_i16,
                             size_t num_frames) {
-        // 채널별 VU RMS 레벨 측정
-        for (int ch = 0; ch < 5; ++ch) {
+        // 채널 1~4 VU RMS 레벨 측정
+        m_vu_levels[0] = 0.0f;
+        for (int ch = 1; ch < 5; ++ch) {
             const float* src = ch_inputs[ch];
             if (!src) {
                 m_vu_levels[ch] = 0.0f;
@@ -325,17 +328,28 @@ private:
         // 라우드니스 매치 & 피크 리미터
         m_loudness.process(m_mixed_f.data(), num_frames);
 
-        // 최신 출력 스펙트럼용 스냅샷 저장 & int16 DAC/USB 출력 변환
-        std::memcpy(m_latest_out.data(), m_mixed_f.data(), num_frames * 2 * sizeof(float));
+        // 마스터 VU 측정, OLED용 모노 다운믹스 스냅샷 저장 및 int16 DAC/USB 출력 변환
+        float sum_sq_master = 0.0f;
+        for (size_t i = 0; i < num_frames; ++i) {
+            float l = mcu_clamp(m_mixed_f[i * 2], -1.0f, 1.0f);
+            float r = mcu_clamp(m_mixed_f[i * 2 + 1], -1.0f, 1.0f);
+            sum_sq_master += l * l + r * r;
+            m_latest_mono[i] = 0.5f * (l + r);
+
+            int16_t pcm_l = static_cast<int16_t>(l * 32767.0f);
+            int16_t pcm_r = static_cast<int16_t>(r * 32767.0f);
+            if (dac_out_i16) {
+                dac_out_i16[i * 2] = pcm_l;
+                dac_out_i16[i * 2 + 1] = pcm_r;
+            }
+            if (usb_out_i16) {
+                usb_out_i16[i * 2] = pcm_l;
+                usb_out_i16[i * 2 + 1] = pcm_r;
+            }
+        }
+        m_vu_levels[0] = std::sqrt(sum_sq_master / static_cast<float>(num_frames * 2));
         m_latest_frames = num_frames;
         m_has_latest_audio = true;
-
-        for (size_t i = 0; i < num_frames * 2; ++i) {
-            float s = mcu_clamp(m_mixed_f[i], -1.0f, 1.0f);
-            int16_t pcm = static_cast<int16_t>(s * 32767.0f);
-            if (dac_out_i16) dac_out_i16[i] = pcm;
-            if (usb_out_i16) usb_out_i16[i] = pcm;
-        }
     }
     void parse_host_command(const char* cmd) {
         if (std::strncmp(cmd, "[LED:", 5) == 0) {
@@ -406,14 +420,14 @@ private:
     std::array<char, PACKET_MAX_LEN> m_rx_buf;
     size_t m_rx_len;
 
+    // AFS, STFT, OLED가 순차 재사용하는 8 KB 공용 FFT 스크래치 버퍼 (Zero-Heap)
+    std::array<ComplexF, 1024> m_shared_fft;
     std::array<float, BLOCK_SIZE * 2> m_mic_f;
-    std::array<float, BLOCK_SIZE * 2> m_usb_f;
-    std::array<float, BLOCK_SIZE * 2> m_line_f;
     std::array<float, BLOCK_SIZE * 2> m_vocal_f;
     std::array<float, BLOCK_SIZE * 2> m_beat_f;
     std::array<float, BLOCK_SIZE * 2> m_inst_f;
     std::array<float, BLOCK_SIZE * 2> m_mixed_f;
-    std::array<float, BLOCK_SIZE * 2> m_latest_out;
+    std::array<float, BLOCK_SIZE> m_latest_mono;
     std::array<float, 5> m_vu_levels;
     std::array<float, EQ_BANDS_COUNT> m_eq_db;
     size_t m_latest_frames = 0;

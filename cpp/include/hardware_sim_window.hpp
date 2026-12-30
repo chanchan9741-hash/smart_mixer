@@ -170,7 +170,7 @@ public:
         m_hWnd = CreateWindowExW(
             0,
             wc.lpszClassName,
-            L"🎛️ Physical Hardware Simulator (STM32H743 Live Firmware)",
+            L"🎛️ Physical Hardware Simulator (NUCLEO-G474RE Live Firmware)",
             (WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME) | WS_VISIBLE,
             CW_USEDEFAULT, CW_USEDEFAULT,
             rc.right - rc.left, rc.bottom - rc.top,
@@ -583,7 +583,8 @@ private:
         HFONT oldFont = reinterpret_cast<HFONT>(SelectObject(hdc, hTitleFont));
 
         SetTextColor(hdc, RGB(240, 242, 245));
-        TextOutW(hdc, 20, 12, L"🎛️ STM32H743 FIRMWARE SIMULATOR (155KB SRAM)", 46);
+        const wchar_t* title = L"🎛️ NUCLEO-G474RE FIRMWARE SIMULATOR (73KB / 128KB SRAM)";
+        TextOutW(hdc, 20, 12, title, static_cast<int>(wcslen(title)));
 
         // 통신 연결 및 온보드 펌웨어 활성 뱃지
         SetTextColor(hdc, tel.pc_host_linked ? RGB(57, 255, 20) : RGB(0, 210, 255));

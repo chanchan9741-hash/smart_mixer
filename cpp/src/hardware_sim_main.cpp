@@ -134,7 +134,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         trigger_howling();
     });
 
-    // 3. 실제 STM32H743 온보드 펌웨어 인스턴스 초기화 (Zero-Heap, 155KB 정적 SRAM)
+    // 3. 실제 NUCLEO-G474RE (STM32G474RET6) 온보드 펌웨어 인스턴스 초기화 (Zero-Heap, 73.055 KB / 128KB SRAM)
     g_sim_ipc = &ipc;
     g_sim_win = &sim_window;
 

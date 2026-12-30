@@ -1,6 +1,6 @@
 /**
  * @file packet_protocol.h
- * @brief STM32H743VIT6 MCU <-> PC Host USB VCP 공용 통신 프로토콜 규격
+ * @brief NUCLEO-G474RE (STM32G474RET6) MCU <-> PC Host USB VCP 공용 통신 프로토콜 규격
  *
  * [STM32 -> PC] (ASCII Line Packets, 115200 bps / USB CDC VCP):
  *  - 5채널 슬라이드 페이더 ADC : "F:<CH0>,<CH1>,<CH2>,<CH3>,<CH4>\n" (0~1023)

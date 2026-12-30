@@ -1,9 +1,9 @@
 /**
  * @file embedded_dsp.hpp
- * @brief STM32H743VIT6 (Cortex-M7 FPU) 온보드 즉석 실시간 DSP 코어
+ * @brief NUCLEO-G474RE / STM32G474RET6 (170MHz Cortex-M4F, FPU/FMAC, 128KB SRAM) 온보드 즉석 실시간 DSP 코어
  *
  * 특징:
- *  - 동적 힙 할당(malloc / new / std::vector / std::mutex) 0 bytes (완전 정적 SRAM 할당)
+ *  - 동적 힙 할당(malloc / new / std::vector / std::mutex) 0 bytes (완전 정적 SRAM 할당, < 80KB)
  *  - I2S/SAI DMA 인터럽트 및 초저지연(< 5ms) 실시간 루프에서 안전하게 구동
  *  - 온보드 AFS(하울링 자동 억제), 3-Band EQ, 5채널 안티-팝 믹서, 라우드니스 매치/리미터,
  *    단독 모드 STFT 스템 분리, ADC/스위치 디바운싱, SSD1306 128x64 OLED 렌더링 내장
@@ -141,20 +141,23 @@ public:
         m_z1_l = m_z2_l = m_z1_r = m_z2_r = 0.0f;
     }
 
+    inline void process_sample(float& xl, float& xr) {
+        if (m_type == BiquadType::Passthrough) return;
+        float yl = m_b0 * xl + m_z1_l;
+        m_z1_l = m_b1 * xl - m_a1 * yl + m_z2_l;
+        m_z2_l = m_b2 * xl - m_a2 * yl;
+        xl = yl;
+
+        float yr = m_b0 * xr + m_z1_r;
+        m_z1_r = m_b1 * xr - m_a1 * yr + m_z2_r;
+        m_z2_r = m_b2 * xr - m_a2 * yr;
+        xr = yr;
+    }
+
     void process(float* stereo_buffer, size_t num_frames) {
         if (m_type == BiquadType::Passthrough) return;
         for (size_t i = 0; i < num_frames; ++i) {
-            float xl = stereo_buffer[i * 2];
-            float yl = m_b0 * xl + m_z1_l;
-            m_z1_l = m_b1 * xl - m_a1 * yl + m_z2_l;
-            m_z2_l = m_b2 * xl - m_a2 * yl;
-            stereo_buffer[i * 2] = yl;
-
-            float xr = stereo_buffer[i * 2 + 1];
-            float yr = m_b0 * xr + m_z1_r;
-            m_z1_r = m_b1 * xr - m_a1 * yr + m_z2_r;
-            m_z2_r = m_b2 * xr - m_a2 * yr;
-            stereo_buffer[i * 2 + 1] = yr;
+            process_sample(stereo_buffer[i * 2], stereo_buffer[i * 2 + 1]);
         }
     }
 
@@ -284,8 +287,8 @@ public:
           m_bin_res(static_cast<float>(sample_rate) / FFT_SIZE),
           m_analysis_idx(0), m_active_filter_count(0),
           m_filter_write_head(0), m_suppressed_count(0), m_last_freq(0.0f) {
-        for (size_t i = 0; i < FFT_SIZE; ++i) {
-            m_window[i] = 0.5f * (1.0f - std::cos(2.0f * MCU_PI * i / (FFT_SIZE - 1)));
+        for (size_t i = 0; i < HALF_N; ++i) {
+            m_window_half[i] = 0.5f * (1.0f - std::cos(2.0f * MCU_PI * i / (FFT_SIZE - 1)));
         }
         m_analysis_buf.fill(0.0f);
         m_candidate_counts.fill(0);
@@ -293,6 +296,7 @@ public:
 
     void set_enabled(bool en) { m_enabled = en; }
     bool is_enabled() const { return m_enabled; }
+    const float* get_hann_half() const { return m_window_half.data(); }
 
     void clear_filters() {
         m_active_filter_count = 0;
@@ -303,17 +307,19 @@ public:
     /**
      * @return 새로 하울링이 감지되어 노치 필터가 배치되었으면 해당 주파수(Hz), 아니면 0.0f
      */
-    float process(float* stereo_buffer, size_t num_frames) {
+    float process(float* stereo_buffer, size_t num_frames, ComplexF* fft_scratch) {
         if (!m_enabled) return 0.0f;
 
         float newly_detected_freq = 0.0f;
 
-        for (size_t i = 0; i < num_frames; ++i) {
-            m_analysis_buf[m_analysis_idx++] = 0.5f * (stereo_buffer[i * 2] + stereo_buffer[i * 2 + 1]);
-            if (m_analysis_idx >= FFT_SIZE) {
-                float f = analyze_and_allocate();
-                if (f > 0.0f) newly_detected_freq = f;
-                m_analysis_idx = 0;
+        if (fft_scratch) {
+            for (size_t i = 0; i < num_frames; ++i) {
+                m_analysis_buf[m_analysis_idx++] = 0.5f * (stereo_buffer[i * 2] + stereo_buffer[i * 2 + 1]);
+                if (m_analysis_idx >= FFT_SIZE) {
+                    float f = analyze_and_allocate(fft_scratch);
+                    if (f > 0.0f) newly_detected_freq = f;
+                    m_analysis_idx = 0;
+                }
             }
         }
 
@@ -329,37 +335,39 @@ public:
     float get_last_suppressed_freq() const { return m_last_freq; }
 
 private:
-    float analyze_and_allocate() {
+    float window_at(size_t i) const {
+        return (i < HALF_N) ? m_window_half[i] : m_window_half[FFT_SIZE - 1 - i];
+    }
+
+    float analyze_and_allocate(ComplexF* fft_scratch) {
         for (size_t i = 0; i < FFT_SIZE; ++i) {
-            m_fft_buf[i] = { m_analysis_buf[i] * m_window[i], 0.0f };
+            fft_scratch[i] = { m_analysis_buf[i] * window_at(i), 0.0f };
         }
-        EmbeddedFFT<FFT_SIZE>::fft(m_fft_buf.data(), false);
+        EmbeddedFFT<FFT_SIZE>::fft(fft_scratch, false);
 
         for (size_t i = 0; i < HALF_N; ++i) {
-            float mag = std::sqrt(m_fft_buf[i].re * m_fft_buf[i].re + m_fft_buf[i].im * m_fft_buf[i].im) + 1e-12f;
+            float mag = std::sqrt(fft_scratch[i].re * fft_scratch[i].re + fft_scratch[i].im * fft_scratch[i].im) + 1e-12f;
             m_mag_db[i] = 20.0f * std::log10(mag);
         }
 
         constexpr int KERNEL = 15;
-        for (size_t i = 0; i < HALF_N; ++i) {
-            float sum = 0.0f;
-            int cnt = 0;
-            int lo = std::max(0, static_cast<int>(i) - KERNEL);
-            int hi = std::min(static_cast<int>(HALF_N) - 1, static_cast<int>(i) + KERNEL);
-            for (int k = lo; k <= hi; ++k) {
-                sum += m_mag_db[k];
-                cnt++;
-            }
-            m_smoothed[i] = sum / static_cast<float>(cnt);
-        }
-
         size_t min_bin = static_cast<size_t>(150.0f / m_bin_res);
         size_t max_bin = std::min(HALF_N - 2, static_cast<size_t>(8000.0f / m_bin_res));
 
         float detected = 0.0f;
         for (size_t b = min_bin; b <= max_bin; ++b) {
             bool is_peak = (m_mag_db[b] > m_mag_db[b - 1]) && (m_mag_db[b] > m_mag_db[b + 1]);
-            bool is_prominent = ((m_mag_db[b] - m_smoothed[b]) > m_threshold_db) && (m_mag_db[b] > -40.0f);
+            bool is_prominent = false;
+            if (is_peak && (m_mag_db[b] > -40.0f)) {
+                int lo = std::max(0, static_cast<int>(b) - KERNEL);
+                int hi = std::min(static_cast<int>(HALF_N) - 1, static_cast<int>(b) + KERNEL);
+                float sum = 0.0f;
+                for (int k = lo; k <= hi; ++k) {
+                    sum += m_mag_db[k];
+                }
+                float smoothed_b = sum / static_cast<float>(hi - lo + 1);
+                is_prominent = (m_mag_db[b] - smoothed_b) > m_threshold_db;
+            }
             if (is_peak && is_prominent) {
                 if (m_candidate_counts[b] < 100) m_candidate_counts[b]++;
                 if (m_candidate_counts[b] >= m_persistence) {
@@ -402,11 +410,9 @@ private:
     uint32_t m_suppressed_count;
     float m_last_freq;
 
-    std::array<float, FFT_SIZE> m_window;
+    std::array<float, HALF_N> m_window_half;
     std::array<float, FFT_SIZE> m_analysis_buf;
-    std::array<ComplexF, FFT_SIZE> m_fft_buf;
     std::array<float, HALF_N> m_mag_db;
-    std::array<float, HALF_N> m_smoothed;
     std::array<uint8_t, HALF_N> m_candidate_counts;
     std::array<EmbeddedBiquad, MAX_NOTCHES> m_notches;
 };
@@ -421,12 +427,12 @@ public:
 
     EmbeddedStftSeparator(int sample_rate = 44100, bool enabled = true)
         : m_sample_rate(sample_rate), m_enabled(enabled) {
-        for (size_t i = 0; i < FFT_SIZE; ++i) {
+        for (size_t i = 0; i < HOP_SIZE; ++i) {
             float h = 0.5f * (1.0f - std::cos(2.0f * MCU_PI * i / FFT_SIZE));
-            m_window[i] = std::sqrt(h);
+            m_window_half[i] = std::sqrt(h);
         }
         m_prev_in_l.fill(0.0f); m_prev_in_r.fill(0.0f);
-        m_tail_v_l.fill(0.0f);  m_tail_v_r.fill(0.0f);
+        m_tail_v.fill(0.0f);
         m_tail_b_l.fill(0.0f);  m_tail_b_r.fill(0.0f);
         m_tail_i_l.fill(0.0f);  m_tail_i_r.fill(0.0f);
     }
@@ -434,31 +440,34 @@ public:
     void set_enabled(bool en) { m_enabled = en; }
     bool is_enabled() const { return m_enabled; }
 
-    void process_block_512(const float* in_stereo, float* v_out, float* b_out, float* i_out) {
-        if (!m_enabled) {
-            std::memcpy(v_out, in_stereo, HOP_SIZE * 2 * sizeof(float));
-            std::memcpy(b_out, in_stereo, HOP_SIZE * 2 * sizeof(float));
-            if (i_out) std::memcpy(i_out, in_stereo, HOP_SIZE * 2 * sizeof(float));
+    void process_block_512(const float* in_stereo, float* v_out, float* b_out, float* i_out, ComplexF* work_fft) {
+        if (!m_enabled || !work_fft) {
+            if (v_out && v_out != in_stereo) std::memcpy(v_out, in_stereo, HOP_SIZE * 2 * sizeof(float));
+            if (b_out && b_out != in_stereo) std::memcpy(b_out, in_stereo, HOP_SIZE * 2 * sizeof(float));
+            if (i_out && i_out != in_stereo) std::memcpy(i_out, in_stereo, HOP_SIZE * 2 * sizeof(float));
             return;
         }
 
+        // Step A: m_prev_in_l/r를 덮어쓰기 전에 분석 윈도우 적재
         for (size_t i = 0; i < HOP_SIZE; ++i) {
-            m_fft_l[i] = { m_prev_in_l[i] * m_window[i], 0.0f };
-            m_fft_r[i] = { m_prev_in_r[i] * m_window[i], 0.0f };
+            float w0 = window_at(i);
+            float w1 = window_at(HOP_SIZE + i);
             float l = in_stereo[i * 2];
             float r = in_stereo[i * 2 + 1];
-            m_fft_l[HOP_SIZE + i] = { l * m_window[HOP_SIZE + i], 0.0f };
-            m_fft_r[HOP_SIZE + i] = { r * m_window[HOP_SIZE + i], 0.0f };
-            m_prev_in_l[i] = l;
-            m_prev_in_r[i] = r;
+            m_fft_l[i] = { m_prev_in_l[i] * w0, 0.0f };
+            m_fft_r[i] = { m_prev_in_r[i] * w0, 0.0f };
+            m_fft_l[HOP_SIZE + i] = { l * w1, 0.0f };
+            m_fft_r[HOP_SIZE + i] = { r * w1, 0.0f };
         }
 
+        // Step B: 순방향 FFT (L / R)
         EmbeddedFFT<FFT_SIZE>::fft(m_fft_l.data(), false);
         EmbeddedFFT<FFT_SIZE>::fft(m_fft_r.data(), false);
 
         float bin_hz = static_cast<float>(m_sample_rate) / FFT_SIZE;
         size_t half = FFT_SIZE / 2;
 
+        // Step C: 주파수 마스킹 (work_fft=Vocal, m_fft_l=Beat_L, m_fft_r=Beat_R; Inst는 선형성 복원)
         for (size_t k = 0; k <= half; ++k) {
             float freq = k * bin_hz;
             ComplexF L = m_fft_l[k];
@@ -484,63 +493,85 @@ public:
             }
 
             ComplexF vl = { M.re * w_vocal, M.im * w_vocal };
-            ComplexF vr = vl;
             ComplexF bl = { L.re * w_beat, L.im * w_beat };
             ComplexF br = { R.re * w_beat, R.im * w_beat };
-            ComplexF il = { L.re - vl.re - bl.re, L.im - vl.im - bl.im };
-            ComplexF ir = { R.re - vr.re - br.re, R.im - vr.im - br.im };
 
-            m_voc_l[k] = vl; m_voc_r[k] = vr;
-            m_b_l[k] = bl;   m_b_r[k] = br;
-            m_in_l[k] = il;  m_in_r[k] = ir;
+            work_fft[k] = vl;
+            m_fft_l[k] = bl;
+            m_fft_r[k] = br;
 
             if (k > 0 && k < half) {
                 size_t mk = FFT_SIZE - k;
-                m_voc_l[mk] = { vl.re, -vl.im }; m_voc_r[mk] = { vr.re, -vr.im };
-                m_b_l[mk]   = { bl.re, -bl.im }; m_b_r[mk]   = { br.re, -br.im };
-                m_in_l[mk]  = { il.re, -il.im }; m_in_r[mk]  = { ir.re, -ir.im };
+                work_fft[mk] = { vl.re, -vl.im };
+                m_fft_l[mk]  = { bl.re, -bl.im };
+                m_fft_r[mk]  = { br.re, -br.im };
             }
         }
 
-        EmbeddedFFT<FFT_SIZE>::fft(m_voc_l.data(), true);
-        EmbeddedFFT<FFT_SIZE>::fft(m_voc_r.data(), true);
-        EmbeddedFFT<FFT_SIZE>::fft(m_b_l.data(), true);
-        EmbeddedFFT<FFT_SIZE>::fft(m_b_r.data(), true);
-        EmbeddedFFT<FFT_SIZE>::fft(m_in_l.data(), true);
-        EmbeddedFFT<FFT_SIZE>::fft(m_in_r.data(), true);
+        // Step D: 역방향 FFT 3회만 수행 (Vocal + Beat L/R)
+        EmbeddedFFT<FFT_SIZE>::fft(work_fft, true);
+        EmbeddedFFT<FFT_SIZE>::fft(m_fft_l.data(), true);
+        EmbeddedFFT<FFT_SIZE>::fft(m_fft_r.data(), true);
 
+        // Step E: IFFT 선형성으로 Inst 복원 및 Overlap-Add (in_stereo == i_out 별칭 안전)
         for (size_t i = 0; i < HOP_SIZE; ++i) {
-            float w0 = m_window[i];
-            float w1 = m_window[HOP_SIZE + i];
-            v_out[i * 2]     = m_tail_v_l[i] + m_voc_l[i].re * w0;
-            v_out[i * 2 + 1] = m_tail_v_r[i] + m_voc_r[i].re * w0;
-            b_out[i * 2]     = m_tail_b_l[i] + m_b_l[i].re * w0;
-            b_out[i * 2 + 1] = m_tail_b_r[i] + m_b_r[i].re * w0;
-            if (i_out) {
-                i_out[i * 2]     = m_tail_i_l[i] + m_in_l[i].re * w0;
-                i_out[i * 2 + 1] = m_tail_i_r[i] + m_in_r[i].re * w0;
+            float in_l = in_stereo[i * 2];
+            float in_r = in_stereo[i * 2 + 1];
+            float w0 = window_at(i);
+            float w1 = window_at(HOP_SIZE + i);
+
+            float v0  = work_fft[i].re;
+            float bl0 = m_fft_l[i].re;
+            float br0 = m_fft_r[i].re;
+            float v1  = work_fft[HOP_SIZE + i].re;
+            float bl1 = m_fft_l[HOP_SIZE + i].re;
+            float br1 = m_fft_r[HOP_SIZE + i].re;
+
+            float il0 = m_prev_in_l[i] * w0 - v0 - bl0;
+            float ir0 = m_prev_in_r[i] * w0 - v0 - br0;
+            float il1 = in_l * w1 - v1 - bl1;
+            float ir1 = in_r * w1 - v1 - br1;
+
+            if (v_out) {
+                float vo = m_tail_v[i] + v0 * w0;
+                v_out[i * 2]     = vo;
+                v_out[i * 2 + 1] = vo;
             }
-            m_tail_v_l[i] = m_voc_l[HOP_SIZE + i].re * w1;
-            m_tail_v_r[i] = m_voc_r[HOP_SIZE + i].re * w1;
-            m_tail_b_l[i] = m_b_l[HOP_SIZE + i].re * w1;
-            m_tail_b_r[i] = m_b_r[HOP_SIZE + i].re * w1;
-            m_tail_i_l[i] = m_in_l[HOP_SIZE + i].re * w1;
-            m_tail_i_r[i] = m_in_r[HOP_SIZE + i].re * w1;
+            if (b_out) {
+                b_out[i * 2]     = m_tail_b_l[i] + bl0 * w0;
+                b_out[i * 2 + 1] = m_tail_b_r[i] + br0 * w0;
+            }
+            if (i_out) {
+                i_out[i * 2]     = m_tail_i_l[i] + il0 * w0;
+                i_out[i * 2 + 1] = m_tail_i_r[i] + ir0 * w0;
+            }
+
+            m_tail_v[i]   = v1  * w1;
+            m_tail_b_l[i] = bl1 * w1;
+            m_tail_b_r[i] = br1 * w1;
+            m_tail_i_l[i] = il1 * w1;
+            m_tail_i_r[i] = ir1 * w1;
+
+            m_prev_in_l[i] = in_l;
+            m_prev_in_r[i] = in_r;
         }
     }
 
 private:
+    float window_at(size_t i) const {
+        if (i < HOP_SIZE) return m_window_half[i];
+        if (i == HOP_SIZE) return 1.0f;
+        return m_window_half[FFT_SIZE - i];
+    }
+
     int m_sample_rate;
     bool m_enabled;
-    std::array<float, FFT_SIZE> m_window;
+    std::array<float, HOP_SIZE> m_window_half;
     std::array<float, HOP_SIZE> m_prev_in_l, m_prev_in_r;
-    std::array<float, HOP_SIZE> m_tail_v_l, m_tail_v_r;
+    std::array<float, HOP_SIZE> m_tail_v;
     std::array<float, HOP_SIZE> m_tail_b_l, m_tail_b_r;
     std::array<float, HOP_SIZE> m_tail_i_l, m_tail_i_r;
     std::array<ComplexF, FFT_SIZE> m_fft_l, m_fft_r;
-    std::array<ComplexF, FFT_SIZE> m_voc_l, m_voc_r;
-    std::array<ComplexF, FFT_SIZE> m_b_l, m_b_r;
-    std::array<ComplexF, FFT_SIZE> m_in_l, m_in_r;
 };
 
 // ============================================================================
@@ -568,18 +599,18 @@ public:
     void process(float* stereo_buffer, size_t num_frames) {
         if (!m_enabled || num_frames == 0 || num_frames > MAX_BLOCK) return;
 
-        std::memcpy(m_temp.data(), stereo_buffer, num_frames * 2 * sizeof(float));
-        m_k_shelf.process(m_temp.data(), num_frames);
-        m_k_hp.process(m_temp.data(), num_frames);
-
-        double sum_sq = 0.0;
-        for (size_t i = 0; i < num_frames * 2; ++i) {
-            sum_sq += static_cast<double>(m_temp[i]) * m_temp[i];
+        float sum_sq = 0.0f;
+        for (size_t i = 0; i < num_frames; ++i) {
+            float kl = stereo_buffer[i * 2];
+            float kr = stereo_buffer[i * 2 + 1];
+            m_k_shelf.process_sample(kl, kr);
+            m_k_hp.process_sample(kl, kr);
+            sum_sq += kl * kl + kr * kr;
         }
-        double mean_sq = sum_sq / static_cast<double>(num_frames * 2);
-        m_measured_lufs = (mean_sq <= 1e-10)
+        float mean_sq = sum_sq / static_cast<float>(num_frames * 2);
+        m_measured_lufs = (mean_sq <= 1e-10f)
             ? -70.0f
-            : mcu_clamp(static_cast<float>(-0.691 + 10.0 * std::log10(mean_sq)), -70.0f, 0.0f);
+            : mcu_clamp(-0.691f + 10.0f * std::log10(mean_sq), -70.0f, 0.0f);
 
         float target_gain = 1.0f;
         if (m_measured_lufs > -50.0f) {
@@ -614,7 +645,6 @@ private:
     float m_measured_lufs;
     EmbeddedBiquad m_k_shelf;
     EmbeddedBiquad m_k_hp;
-    std::array<float, MAX_BLOCK * 2> m_temp;
 };
 
 // ============================================================================
@@ -789,9 +819,6 @@ public:
     static constexpr size_t FFT_SIZE = 1024;
 
     EmbeddedOledRenderer(int sample_rate = 44100) {
-        for (size_t i = 0; i < FFT_SIZE; ++i) {
-            m_window[i] = 0.5f * (1.0f - std::cos(2.0f * MCU_PI * i / (FFT_SIZE - 1)));
-        }
         float bin_res = static_cast<float>(sample_rate) / FFT_SIZE;
         float log_min = std::log10(100.0f);
         float log_max = std::log10(12000.0f);
@@ -811,28 +838,33 @@ public:
         m_framebuffer.fill(0);
     }
 
-    void compute_spectrum(const float* stereo_buf, size_t num_frames) {
+    void compute_spectrum_mono(const float* mono_buf, size_t num_frames,
+                               ComplexF* fft_scratch, const float* hann_half) {
+        if (!mono_buf || !fft_scratch) return;
+        size_t n = std::min(num_frames, FFT_SIZE);
+        for (size_t i = 0; i < n; ++i) {
+            float w = hann_half ? ((i < FFT_SIZE / 2) ? hann_half[i] : hann_half[FFT_SIZE - 1 - i]) : 1.0f;
+            fft_scratch[i] = { mono_buf[i] * w, 0.0f };
+        }
+        for (size_t i = n; i < FFT_SIZE; ++i) {
+            fft_scratch[i] = { 0.0f, 0.0f };
+        }
+        finish_spectrum_bars(fft_scratch);
+    }
+
+    void compute_spectrum(const float* stereo_buf, size_t num_frames,
+                          ComplexF* fft_scratch, const float* hann_half) {
+        if (!stereo_buf || !fft_scratch) return;
         size_t n = std::min(num_frames, FFT_SIZE);
         for (size_t i = 0; i < n; ++i) {
             float mono = 0.5f * (stereo_buf[i * 2] + stereo_buf[i * 2 + 1]);
-            m_fft_buf[i] = { mono * m_window[i], 0.0f };
+            float w = hann_half ? ((i < FFT_SIZE / 2) ? hann_half[i] : hann_half[FFT_SIZE - 1 - i]) : 1.0f;
+            fft_scratch[i] = { mono * w, 0.0f };
         }
         for (size_t i = n; i < FFT_SIZE; ++i) {
-            m_fft_buf[i] = { 0.0f, 0.0f };
+            fft_scratch[i] = { 0.0f, 0.0f };
         }
-
-        EmbeddedFFT<FFT_SIZE>::fft(m_fft_buf.data(), false);
-
-        for (size_t i = 0; i < NUM_BARS; ++i) {
-            float sum_mag = 0.0f;
-            for (size_t b = m_band_start[i]; b < m_band_end[i]; ++b) {
-                sum_mag += std::sqrt(m_fft_buf[b].re * m_fft_buf[b].re + m_fft_buf[b].im * m_fft_buf[b].im);
-            }
-            float avg_mag = sum_mag / static_cast<float>(m_band_end[i] - m_band_start[i]) + 1e-12f;
-            float norm = (20.0f * std::log10(avg_mag) + 60.0f) / 60.0f;
-            norm = mcu_clamp(norm, 0.0f, 1.0f);
-            m_bars[i] = std::max(norm, m_bars[i] * 0.85f);
-        }
+        finish_spectrum_bars(fft_scratch);
     }
 
     void render_framebuffer(bool afs_on, bool stem_on, bool loud_on, bool howling_alert) {
@@ -864,6 +896,21 @@ public:
     const float* get_bars() const { return m_bars.data(); }
 
 private:
+    void finish_spectrum_bars(ComplexF* fft_scratch) {
+        EmbeddedFFT<FFT_SIZE>::fft(fft_scratch, false);
+
+        for (size_t i = 0; i < NUM_BARS; ++i) {
+            float sum_mag = 0.0f;
+            for (size_t b = m_band_start[i]; b < m_band_end[i]; ++b) {
+                sum_mag += std::sqrt(fft_scratch[b].re * fft_scratch[b].re + fft_scratch[b].im * fft_scratch[b].im);
+            }
+            float avg_mag = sum_mag / static_cast<float>(m_band_end[i] - m_band_start[i]) + 1e-12f;
+            float norm = (20.0f * std::log10(avg_mag) + 60.0f) / 60.0f;
+            norm = mcu_clamp(norm, 0.0f, 1.0f);
+            m_bars[i] = std::max(norm, m_bars[i] * 0.85f);
+        }
+    }
+
     void set_pixel(int x, int y, bool on) {
         if (x < 0 || x >= OLED_WIDTH || y < 0 || y >= OLED_HEIGHT) return;
         size_t idx = static_cast<size_t>(x) + (static_cast<size_t>(y) / 8) * OLED_WIDTH;
@@ -878,8 +925,6 @@ private:
         }
     }
 
-    std::array<float, FFT_SIZE> m_window;
-    std::array<ComplexF, FFT_SIZE> m_fft_buf;
     std::array<size_t, NUM_BARS> m_band_start;
     std::array<size_t, NUM_BARS> m_band_end;
     std::array<float, NUM_BARS> m_bars;

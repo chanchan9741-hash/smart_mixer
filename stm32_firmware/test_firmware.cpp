@@ -1,4 +1,5 @@
 #include <iostream>
+#include <iomanip>
 #include <cassert>
 #include <cmath>
 #include <cstring>
@@ -45,11 +46,12 @@ static HwCallbacks_t make_mock_cb() {
 }
 
 void test_static_sram_footprint() {
-    std::cout << "[MCU Test 1] Static SRAM Footprint (STM32H743 1MB Limit)...";
+    std::cout << "[MCU Test 1] Static SRAM Footprint (STM32G474RE 128KB Limit: 96KB Main + 32KB CCM)...";
     size_t bytes = sizeof(Stm32MixerFirmware);
-    // AXI SRAM(512KB) 내에 여유롭게 들어가야 함 (목표 < 200KB)
-    assert(bytes < 200 * 1024);
-    std::cout << " PASSED (" << (bytes / 1024.0) << " KB static, 0 heap)\n";
+    // STM32G474RE 96KB Main SRAM 내에서도 여유롭게 들어가야 함 (목표 < 80KB)
+    assert(bytes < 80 * 1024);
+    std::cout << " PASSED (" << bytes << " bytes = "
+              << std::fixed << std::setprecision(3) << (bytes / 1024.0) << " KB static, 0 heap)\n";
 }
 
 void test_adc_smoothing_and_vcp_tx() {
@@ -202,15 +204,67 @@ void test_multitrack_hil_simulator_block() {
     std::cout << " PASSED\n";
 }
 
+void test_stft_cola_reconstruction() {
+    std::cout << "[MCU Test 7] Optimized STFT COLA Reconstruction (v + b + i == delayed input)...";
+    static EmbeddedStftSeparator stft(44100, true);
+    static std::array<ComplexF, EmbeddedStftSeparator::FFT_SIZE> shared_fft;
+
+    constexpr size_t HOP = EmbeddedStftSeparator::HOP_SIZE;
+    constexpr int NUM_BLOCKS = 6;
+    constexpr float PI = 3.14159265358979323846f;
+
+    std::vector<float> all_in(NUM_BLOCKS * HOP * 2, 0.0f);
+    std::vector<float> v_out(HOP * 2, 0.0f);
+    std::vector<float> b_out(HOP * 2, 0.0f);
+    std::vector<float> i_out(HOP * 2, 0.0f);
+
+    float max_err = 0.0f;
+    double e_vocal = 0.0, e_beat = 0.0, e_inst = 0.0;
+
+    for (int blk = 0; blk < NUM_BLOCKS; ++blk) {
+        float* in_blk = &all_in[blk * HOP * 2];
+        for (size_t n = 0; n < HOP; ++n) {
+            size_t idx = static_cast<size_t>(blk) * HOP + n;
+            float t = static_cast<float>(idx) / 44100.0f;
+            float vocal = 0.35f * std::sin(2.0f * PI * 600.0f * t);   // Center mono vocal
+            float beat  = 0.30f * std::sin(2.0f * PI * 100.0f * t);   // Sub-bass beat
+            float side  = 0.25f * std::sin(2.0f * PI * 1800.0f * t);  // Stereo side inst (L=-R)
+            in_blk[n * 2]     = vocal + beat + side;
+            in_blk[n * 2 + 1] = vocal + beat - side;
+        }
+
+        stft.process_block_512(in_blk, v_out.data(), b_out.data(), i_out.data(), shared_fft.data());
+
+        if (blk >= 2) {
+            // 출력은 HOP(512) 샘플 지연된 직전 블록과 일치해야 함
+            const float* expected = &all_in[(blk - 1) * HOP * 2];
+            for (size_t k = 0; k < HOP * 2; ++k) {
+                float sum = v_out[k] + b_out[k] + i_out[k];
+                float err = std::fabs(sum - expected[k]);
+                if (err > max_err) max_err = err;
+                e_vocal += static_cast<double>(v_out[k]) * v_out[k];
+                e_beat  += static_cast<double>(b_out[k]) * b_out[k];
+                e_inst  += static_cast<double>(i_out[k]) * i_out[k];
+            }
+        }
+    }
+
+    assert(max_err < 1e-4f);
+    assert(e_vocal > 1.0 && e_beat > 1.0 && e_inst > 1.0);
+    std::cout << " PASSED (max_err=" << max_err
+              << ", E_v=" << e_vocal << ", E_b=" << e_beat << ", E_i=" << e_inst << ")\n";
+}
+
 int main() {
-    std::cout << "\n=== Running STM32 Hardware Firmware Verification ===\n";
+    std::cout << "\n=== Running NUCLEO-G474RE Firmware Verification ===\n";
     test_static_sram_footprint();
     test_adc_smoothing_and_vcp_tx();
     test_button_debouncer_and_encoder();
     test_onboard_afs_howling_and_oled();
     test_host_vcp_rx_sync();
     test_multitrack_hil_simulator_block();
-    std::cout << "=== All 6 MCU Firmware Tests Passed Successfully! ===\n\n";
+    test_stft_cola_reconstruction();
+    std::cout << "=== All 7 MCU Firmware Tests Passed Successfully! ===\n\n";
     return 0;
 }
 

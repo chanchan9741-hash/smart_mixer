@@ -17,7 +17,7 @@
 
 #include "stm32_mixer_app.hpp"
 
-// STM32H743 AXI SRAM(512KB)에 정적 배치되는 단일 펌웨어 인스턴스 (힙 할당 0 bytes)
+// NUCLEO-G474RE (STM32G474RET6, 96KB Main SRAM + 32KB CCM SRAM)에 정적 배치되는 단일 펌웨어 인스턴스 (힙 할당 0 bytes)
 static SmartMixerMCU::Stm32MixerFirmware g_stm32_mixer;
 
 extern "C" {
